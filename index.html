@@ -83,7 +83,7 @@ input{flex:1;font-size:20px;padding:12px 14px;border-radius:12px;border:2px soli
 <div id="ed" class="screen hide">
   <div class="hdr"><button class="b" id="back">← สมุด</button><span class="t" id="title"></span><span></span></div>
   <div class="bar">
-    <button class="b" data-t="pen">✏️ปากกา</button>
+    <button class="b" data-t="pen">✏️ ปากกา</button>
     <button class="b" data-t="link">🔗 ปากกาโยง</button>
     <button class="b" data-t="link2">🔗 ปากกาโยง 2</button>
     <button class="b" id="lkb" disabled>✂ ตัดเส้น</button>
@@ -208,11 +208,93 @@ function drawItem(k,s){
   for(let i=2;i<p.length;i+=2)ctx.lineTo(p[i],p[i+1]);
   ctx.stroke();ctx.globalCompositeOperation='source-over';
 }
-function redraw(){
-  cvs.forEach(k=>{[k.x,k.nx].forEach(x=>{x.setTransform(1,0,0,1,0,0);x.clearRect(0,0,k.c.width,k.c.height)})});
-  cur.strokes.forEach(s=>cvs.forEach(k=>drawItem(k,s)));
+const rowBounds=new WeakMap();
+
+function strokeRows(stroke){
+  if(rowBounds.has(stroke))return rowBounds.get(stroke);
+  let top=Infinity,bottom=-Infinity;
+  const include=(y,height=0)=>{
+    top=Math.min(top,y);
+    bottom=Math.max(bottom,y+height);
+  };
+  const pad=(stroke.w??0)/2+2;
+  switch(stroke.t){
+    case 'kb':
+      break;
+    case 'clr':
+      return [0,Infinity];
+    case 'pgclr':
+      include(stroke.page*CH,CH);
+      break;
+    case 'x':
+      include(stroke.row*CELL,CELL);
+      break;
+    case 'n':
+      for(const cell of stroke.cells)include((cell[3]??cell[1]*CELL)-32,CELL+64);
+      break;
+    case 'n7':
+      include(stroke.y-2,7*ROW7+4);
+      break;
+    case 'k':
+    case 'k2': {
+      const legacy=stroke.t==='k2'&&stroke.gap!=null&&!stroke.ry;
+      const center=stroke.t==='k' ? stroke.y : legacy ? stroke.y+stroke.gap/2 : stroke.cy??stroke.y;
+      const radius=stroke.ry??(stroke.t==='k' ? stroke.r??27 : legacy ? stroke.gap/2+4 : 64);
+      include(center-radius-pad,2*(radius+pad));
+      if(stroke.px!=null){
+        const previousRadius=stroke.pry??radius;
+        include(stroke.py-previousRadius-pad,2*(previousRadius+pad));
+      }
+      break;
+    }
+    default:
+      for(let i=1;i<stroke.pts.length;i+=2)include(stroke.pts[i]-pad,2*pad);
+  }
+  const rows=[Math.floor(top),Math.ceil(bottom)];
+  rowBounds.set(stroke,rows);
+  return rows;
 }
-const drawAll=s=>cvs.forEach(k=>drawItem(k,s));
+
+function drawAll(stroke){
+  const [top,bottom]=strokeRows(stroke);
+  for(let page=Math.max(0,Math.floor(top/CH));page<Math.min(cvs.length,Math.ceil(bottom/CH));page++){
+    drawItem(cvs[page],stroke);
+  }
+}
+
+function redraw([top,bottom]=[0,cvs.length*CH]){
+  const first=Math.max(0,Math.floor(top/CH));
+  const end=Math.min(cvs.length,Math.ceil(bottom/CH));
+  if(first>=end)return;
+
+  // Preserve pixels outside the rows affected by the undone action.
+  for(let page=first;page<end;page++){
+    const canvas=cvs[page];
+    const startY=Math.max(top,canvas.y);
+    const height=Math.min(bottom,canvas.y+CH)-startY;
+    for(const ctx of [canvas.x,canvas.nx]){
+      ctx.save();
+      ctx.setTransform(D,0,0,D,0,-canvas.y*D);
+      ctx.beginPath();
+      ctx.rect(0,startY,W,height);
+      ctx.clip();
+      ctx.clearRect(0,startY,W,height);
+    }
+  }
+  for(const stroke of cur.strokes){
+    const [strokeTop,strokeBottom]=strokeRows(stroke);
+    const from=Math.max(top,strokeTop);
+    const to=Math.min(bottom,strokeBottom);
+    if(from>=to)continue;
+    for(let page=Math.max(first,Math.floor(from/CH));page<Math.min(end,Math.ceil(to/CH));page++){
+      drawItem(cvs[page],stroke);
+    }
+  }
+  for(let page=first;page<end;page++){
+    cvs[page].x.restore();
+    cvs[page].nx.restore();
+  }
+}
 function pack(){return {strokes:cur.strokes,chunks:cur.chunks,cr}}
 function save(now){
   clearTimeout(tm);
@@ -256,7 +338,7 @@ sheet.addEventListener('pointerdown',e=>{
   if(tool==='rowx'){const row=Math.floor(p[1]/CELL);const it={t:'x',row};cur.strokes.push(it);drawAll(it);save();return}
   try{sheet.setPointerCapture(e.pointerId)}catch(_){}
   cs={t:tool==='pen'?'p':'e',c:color,w:tool==='pen'?SZ[si]:SZ[si]*5,pts:[p[0],p[1]]};
-  drawAll(cs);
+  drawAll({...cs});
 });
 sheet.addEventListener('pointermove',e=>{
   if(!cs)return;e.preventDefault();
@@ -266,7 +348,7 @@ sheet.addEventListener('pointermove',e=>{
     cs.pts.push(p[0],p[1]);drawAll(seg);
   });
 });
-const end=()=>{if(cs){cur.strokes.push(cs);cs=null;save()}};
+const end=()=>{if(cs){strokeRows(cs);cur.strokes.push(cs);cs=null;save()}};
 sheet.addEventListener('pointerup',end);sheet.addEventListener('pointercancel',end);sheet.addEventListener('pointercancel',()=>{tap=null});
 
 function setTool(t){
@@ -283,7 +365,20 @@ document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{
 document.querySelector('[data-c]').classList.add('on');
 const sizeBtn=$('#size');sizeBtn.textContent=SN[si];
 sizeBtn.onclick=()=>{si=(si+1)%3;sizeBtn.textContent=SN[si]};
-$('#undo').onclick=()=>{if(cur.strokes.length){const s=cur.strokes.pop();redraw();rebuildLk();if(s.t==='n'){cr=s.cells[0][1];showCur()}else if(s.t==='n7'){cr=Math.round(s.y/CELL);showCur()}save()}};
+$('#undo').onclick=()=>{
+  const stroke=cur.strokes.pop();
+  if(!stroke)return;
+  redraw(strokeRows(stroke));
+  if(['k','k2','kb','clr','pgclr'].includes(stroke.t))rebuildLk();
+  if(stroke.t==='n'&&stroke.cells.length){
+    cr=stroke.cells[0][1];
+    showCur();
+  }else if(stroke.t==='n7'){
+    cr=Math.round(stroke.y/CELL);
+    showCur();
+  }
+  save();
+};
 $('#save').onclick=()=>{if(save(true))toast('บันทึกแล้ว ✓')};
 $('#back').onclick=()=>{save(true);cur=null;home()};
 $('#more').onclick=()=>{cur.chunks++;build();save();toast('เพิ่มกระดาษแล้ว')};
